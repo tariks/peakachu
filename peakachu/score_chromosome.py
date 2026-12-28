@@ -35,7 +35,7 @@ def main(args):
 
     # ccname is consistent with chromosome labels in .hic / .cool
     ccname = args.chrom
-    cikada = 'chr' + ccname.lstrip('chr')  # cikada always has prefix "chr"
+    cikada = ccname if ccname.startswith('chr') else 'chr' + ccname  # cikada always has prefix "chr"
 
     if not hic:
         if correct:

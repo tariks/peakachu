@@ -39,7 +39,7 @@ def main(args):
     queue = []
     for key in chromosomes:
 
-        chromlabel = key.lstrip('chr')
+        chromlabel = key[3:] if key.startswith('chr') else key
         if (not args.chroms) or (chromlabel.isdigit() and '#' in args.chroms) or (chromlabel in args.chroms):
             queue.append(key)
     

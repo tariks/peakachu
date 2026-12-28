@@ -26,6 +26,8 @@ def parse_peakachu(fil, thre, res):
         intermediate.sort(reverse=True)
         if len(intermediate) > 1:
             results[c] = second_run(intermediate)
+        elif len(intermediate) == 1:
+            results[c] = [intermediate[0][1]]
         else:
             results[c] = []
             
