@@ -85,7 +85,7 @@ def parsebed(chiafile, lower=50000, upper=4000000):
                 continue
             
             # always has prefix "chr", avoid potential bugs
-            chrom = 'chr' + p[0].lstrip('chr')
+            chrom = p[0] if p[0].startswith('chr') else 'chr' + p[0]
             coords[chrom].add((s1, e1, s2, e2))
 
     for c in coords:
