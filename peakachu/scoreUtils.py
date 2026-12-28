@@ -26,11 +26,17 @@ class Chromosome():
         self.raw_M = raw_M
         self.weights = weights
 
-        # lower down the memory usage
-        R, C = M.nonzero()
-        validmask = np.isfinite(M.data) & (C-R > (-2*width)) & (C-R < (upper+2*width))
-        R, C, data = R[validmask], C[validmask], M.data[validmask]
+        # lower down the memory usage (use COO so explicit zeros never misalign with .data)
+        M_coo = M.tocoo()
+        R, C, data = M_coo.row, M_coo.col, M_coo.data
+        validmask = np.isfinite(data) & (C - R > (-2 * width)) & (C - R < (upper + 2 * width))
+        R, C, data = R[validmask], C[validmask], data[validmask]
         self.M = sparse.csr_matrix((data, (R, C)), shape=M.shape)
+        self._band_offset = 2 * width
+        self._band_width = upper + 4 * width
+        self._band = np.zeros((M.shape[0], self._band_width), dtype=np.float64)
+        if R.size > 0:
+            self._band[R, C - R + self._band_offset] = data
         self.get_candidate(lower, upper)
         self.chromname = cname
         self.r = res
@@ -39,56 +45,77 @@ class Chromosome():
     
     def get_candidate(self, lower, upper):
 
-        x_arr = np.array([], dtype=int)
-        y_arr = np.array([], dtype=int)
-        p_arr = np.array([], dtype=float)
+        xs = []
+        ys = []
+        ps = []
         idx = np.arange(self.raw_M.shape[0])
-        for i in range(lower, upper+1):
+        for i in range(lower, upper + 1):
             diag = self.raw_M.diagonal(i)
             e = self.background[i]
             if (diag.size > 0) and (e > 0):
-                xi = idx[:-i]
-                yi = idx[i:]
+                pos = diag > 0
+                if not pos.any():
+                    continue
+                xi = idx[:-i][pos]
+                yi = idx[i:][pos]
+                d_pos = diag[pos]
                 if self.weights is None:
-                    exp = np.ones(diag.size, dtype=float) * e
+                    exp = np.full(d_pos.size, e, dtype=float)
                 else:
-                    b1 = self.weights[:-i]
-                    b2 = self.weights[i:]
-                    exp = np.ones(diag.size, dtype=float) * e / (b1 * b2)
-                
-                Poiss = stats.poisson(exp)
-                pvalues = Poiss.sf(diag)
-                mask = (diag > 0) & np.isfinite(pvalues)
-                x_arr = np.r_[x_arr, xi[mask]]
-                y_arr = np.r_[y_arr, yi[mask]]
-                p_arr = np.r_[p_arr, pvalues[mask]]
-        
-        #qvalues = multipletests(p_arr, method = 'fdr_bh')[1]
-        mask = p_arr < 0.01
-        self.ridx, self.cidx = x_arr[mask], y_arr[mask]
+                    b1 = self.weights[:-i][pos]
+                    b2 = self.weights[i:][pos]
+                    exp = e / (b1 * b2)
+
+                pvalues = stats.poisson(exp).sf(d_pos)
+                finite = np.isfinite(pvalues)
+                if finite.any():
+                    xs.append(xi[finite])
+                    ys.append(yi[finite])
+                    ps.append(pvalues[finite])
+
+        if xs:
+            x_arr = np.concatenate(xs)
+            y_arr = np.concatenate(ys)
+            p_arr = np.concatenate(ps)
+            mask = p_arr < 0.01
+            self.ridx, self.cidx = x_arr[mask], y_arr[mask]
+        else:
+            self.ridx = np.empty(0, dtype=int)
+            self.cidx = np.empty(0, dtype=int)
 
     def getwindow(self, coords):
         
         w = self.w
-        coords = np.r_[coords]
-        xi, yi = coords[:,0], coords[:,1]
+        coords = np.asarray(coords)
+        if coords.size == 0:
+            return np.empty((0, (2 * w + 1) ** 2), dtype=np.float64), np.empty((0, 2), dtype=int)
+        xi, yi = coords[:, 0], coords[:, 1]
         mask = (xi - w >= 0) & (yi + w + 1 <= self.M.shape[0])
         xi, yi = xi[mask], yi[mask]
-        seed = np.arange(-w, w+1)
+        if xi.size == 0:
+            return np.empty((0, (2 * w + 1) ** 2), dtype=np.float64), np.empty((0, 2), dtype=int)
+        seed = np.arange(-w, w + 1)
         delta = np.tile(seed, (seed.size, 1))
         xxx = xi.reshape((xi.size, 1, 1)) + delta.T
         yyy = yi.reshape((yi.size, 1, 1)) + delta
-        v = np.array(self.M[xxx.ravel(), yyy.ravel()]).ravel()
-        vvv = v.reshape((xi.size, seed.size, seed.size))
+        # O(1) dense banded lookup (exact match to self.M for all offsets in (-2w, upper+2w))
+        off = yyy - xxx + self._band_offset
+        in_band = (off >= 0) & (off < self._band_width)
+        if in_band.all():
+            vvv = self._band[xxx, off]
+        else:
+            vvv = np.zeros(xxx.shape, dtype=np.float64)
+            vvv[in_band] = self._band[xxx[in_band], off[in_band]]
         windows, clist = distance_normalize(vvv, self.exp_arr, xi, yi, w)
-        fea = []
-        for arr in windows:
-            tmp = gaussian_filter(arr, sigma=1, order=0)
-            scaled_arr = image_normalize(tmp)
-            fea.append(scaled_arr.ravel())
-
-        fea = np.r_[fea]
-        clist = np.r_[clist]
+        if len(windows) == 0:
+            return np.empty((0, (2 * w + 1) ** 2), dtype=np.float64), np.empty((0, 2), dtype=int)
+        win_arr = np.asarray(windows, dtype=np.float64)
+        smoothed = gaussian_filter(win_arr, sigma=(0, 1, 1), order=0)
+        wmin = smoothed.min(axis=(1, 2), keepdims=True)
+        wmax = smoothed.max(axis=(1, 2), keepdims=True)
+        scaled = (smoothed - wmin) / (wmax - wmin)
+        fea = scaled.reshape((scaled.shape[0], -1))
+        clist = np.asarray(clist, dtype=int)
 
         return fea, clist
 
@@ -96,28 +123,34 @@ class Chromosome():
 
         print('scoring matrix {}'.format(self.chromname))
         print('number of candidates {}'.format(self.ridx.size))
-        total_coords = [(r, c) for r, c in zip(self.ridx, self.cidx)]
-        ri = np.r_[[]]
-        ci = np.r_[[]]
-        prob_pool = np.r_[[]]
+        ri_parts = []
+        ci_parts = []
+        prob_parts = []
         # to lower down the memory usage
         batch_size = 100000
-        for t in range(0, len(total_coords), batch_size):
-            coords = total_coords[t:t+batch_size]
+        n_cand = self.ridx.size
+        for t in range(0, n_cand, batch_size):
+            coords = np.column_stack((self.ridx[t:t + batch_size], self.cidx[t:t + batch_size]))
             fea, clist = self.getwindow(coords)
-            if fea.shape[0] > 1:
+            if fea.shape[0] > 0:
                 p = self.model.predict_proba(fea)[:, 1]
                 pfilter = p > thre
-                ri = np.r_[ri, clist[:, 0][pfilter]]
-                ci = np.r_[ci, clist[:, 1][pfilter]]
-                prob_pool = np.r_[prob_pool, p[pfilter]]
-        ri = ri.astype(int)
-        ci = ci.astype(int)
-        
+                if pfilter.any():
+                    ri_parts.append(clist[:, 0][pfilter])
+                    ci_parts.append(clist[:, 1][pfilter])
+                    prob_parts.append(p[pfilter])
+        if ri_parts:
+            ri = np.concatenate(ri_parts).astype(int)
+            ci = np.concatenate(ci_parts).astype(int)
+            prob_pool = np.concatenate(prob_parts)
+        else:
+            ri = np.empty(0, dtype=int)
+            ci = np.empty(0, dtype=int)
+            prob_pool = np.empty(0, dtype=float)
         
         result = sparse.csr_matrix((prob_pool, (ri, ci)), shape=self.M.shape)
         if ri.size > 0:
-            data = np.array(self.M[ri, ci]).ravel()
+            data = self._band[ri, ci - ri + self._band_offset]
             self.M = sparse.csr_matrix((data, (ri, ci)), shape=self.M.shape)
         else:
             self.M = result
@@ -126,10 +159,16 @@ class Chromosome():
 
     def writeBed(self, outfil, prob_csr, raw_csr):
         
+        prob_coo = prob_csr.tocoo()
+        r = prob_coo.row
+        c = prob_coo.col
+        pvals = prob_coo.data
+        raw_vals = np.asarray(raw_csr[r, c]).ravel() if r.size > 0 else np.empty(0)
+        res = self.r
+        cname = self.chromname
         with open(outfil, 'a') as out:
-            r, c = prob_csr.nonzero()
-            for i in range(r.size):
-                line = [self.chromname, r[i]*self.r, (r[i]+1)*self.r,
-                        self.chromname, c[i]*self.r, (c[i]+1)*self.r,
-                        prob_csr[r[i],c[i]], raw_csr[r[i],c[i]]]
-                out.write('\t'.join(list(map(str, line)))+'\n')
+            lines = [
+                f"{cname}\t{ri * res}\t{(ri + 1) * res}\t{cname}\t{ci * res}\t{(ci + 1) * res}\t{pv}\t{rv}\n"
+                for ri, ci, pv, rv in zip(r, c, pvals, raw_vals)
+            ]
+            out.writelines(lines)

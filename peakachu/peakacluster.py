@@ -37,6 +37,10 @@ def second_run(sort_list):
     pos = np.r_[[i[1] for i in sort_list]]
     final_list = []
     _, labels = dbscan(pos, eps=3, min_samples=2)
+    by_label = defaultdict(list)
+    for idx, lbl in enumerate(labels):
+        if lbl != -1:
+            by_label[lbl].append((int(pos[idx, 0]), int(pos[idx, 1])))
     visited = set()
     for i, p in enumerate(sort_list):
         if p[1] in visited:
@@ -46,10 +50,8 @@ def second_run(sort_list):
             visited.add(p[1])
             final_list.append(p[1])
         else:
-            sub = pos[labels == c]
             final_list.append(p[1])
-            for t in sub:
-                visited.add((int(t[0]), int(t[1])))
+            visited.update(by_label[c])
     
     return final_list
 
@@ -59,16 +61,19 @@ def find_anchors(pos, min_count=3, min_dis=2, wlen=4):
     refidx = range(min(count), max(count)+1)
     signal = np.r_[[count[i] for i in refidx]]
     summits = find_peaks(signal, height=min_count, distance=min_dis)[0]
-    sorted_summits = [(signal[i],i) for i in summits]
-    sorted_summits.sort(reverse=True) # sort by peak count
+    if summits.size == 0:
+        return set()
+    widths = peak_widths(signal, summits, rel_height=1, wlen=wlen)
+    left_ips = np.round(widths[2]).astype(int)
+    right_ips = np.round(widths[3]).astype(int)
+    sorted_order = sorted(range(summits.size), key=lambda k: (signal[summits[k]], summits[k]), reverse=True)
     
     peaks = set()
     records = {}
-    for _, i in sorted_summits:
-        tmp = peak_widths(signal, [i], rel_height=1, wlen=wlen)[2:4]
-        li, ri = int(np.round(tmp[0][0])), int(np.round(tmp[1][0]))
-        lb = refidx[li]
-        rb = refidx[ri]
+    for k in sorted_order:
+        i = int(summits[k])
+        lb = refidx[int(left_ips[k])]
+        rb = refidx[int(right_ips[k])]
         if not len(peaks):
             peaks.add((refidx[i], lb, rb))
             for b in range(lb, rb+1):
@@ -95,36 +100,43 @@ def _cluster_core(sort_list, r, visited, final_list):
     pos = np.r_[[i[1] for i in sort_list]]
     if len(pos) >= 2:
         _, labels = dbscan(pos, eps=r, min_samples=2)
+        by_label = defaultdict(list)
+        for idx, lbl in enumerate(labels):
+            if lbl != -1:
+                by_label[lbl].append(idx)
         pool = set()
         for i, p in enumerate(sort_list):
             if p[1] in pool:
                 continue
             c = labels[i]
-            if c==-1:
+            if c == -1:
                 continue
-            sub = pos[labels==c]
+            sub = pos[by_label[c]]
             cen = p[1]
             rad = r
             Local = [p[1]]
             ini = -1
             while len(sub):
-                out = []
-                for q in sub:
-                    if tuple(q) in pool:
-                        continue
-                    tmp = euclidean(q, cen)
-                    if tmp<=rad:
-                        Local.append(tuple(q))
-                    else:
-                        out.append(tuple(q))
-                if len(out)==ini:
+                if pool:
+                    keep = np.fromiter(((int(q[0]), int(q[1])) not in pool for q in sub), dtype=bool, count=len(sub))
+                    sub = sub[keep]
+                    if len(sub) == 0:
+                        break
+                dists = np.hypot(sub[:, 0] - cen[0], sub[:, 1] - cen[1])
+                inside = dists <= rad
+                out_arr = sub[~inside]
+                if inside.any():
+                    for q in sub[inside]:
+                        Local.append((int(q[0]), int(q[1])))
+                if len(out_arr) == ini:
                     break
-                ini = len(out)
-                tmp = np.r_[Local]
+                ini = len(out_arr)
+                tmp = np.asarray(Local)
                 # assign centroid to a certain pixel
                 cen = tuple(tmp.mean(axis=0).round().astype(int))
-                rad = np.int64(np.round(max([euclidean(cen,q) for q in Local]))) + r
-                sub = np.r_[out]
+                ldists = np.hypot(tmp[:, 0] - cen[0], tmp[:, 1] - cen[1])
+                rad = np.int64(np.round(ldists.max())) + r
+                sub = out_arr
             for q in Local:
                 pool.add(q)
             final_list.append((p[1], cen, rad))
@@ -142,16 +154,37 @@ def local_clustering(Donuts, min_count=3, r=2):
     x_anchors = find_anchors(x, min_count=min_count, min_dis=r)
     y_anchors = find_anchors(y, min_count=min_count, min_dis=r)
     visited = set()
-    lookup = set(zip(x, y))
-    for x_a in x_anchors:
-        for y_a in y_anchors:
-            sort_list = []
-            for i in range(x_a[1], x_a[2]+1):
-                for j in range(y_a[1], y_a[2]+1):
-                    if (i, j) in lookup:
-                        sort_list.append((Donuts[(i,j)], (i,j)))
-            sort_list.sort(reverse=True)
-            _cluster_core(sort_list, r, visited, final_list)
+
+    # Map bin -> covering anchors to avoid O(|x_anchors| * |y_anchors| * width^2) empty scans
+    x_list = list(x_anchors)
+    y_list = list(y_anchors)
+    x_bin_to_a = defaultdict(list)
+    for xi_id, x_a in enumerate(x_list):
+        for b in range(x_a[1], x_a[2] + 1):
+            x_bin_to_a[b].append(xi_id)
+    y_bin_to_a = defaultdict(list)
+    for yi_id, y_a in enumerate(y_list):
+        for b in range(y_a[1], y_a[2] + 1):
+            y_bin_to_a[b].append(yi_id)
+
+    pair_buckets = defaultdict(list)
+    for i, j in zip(x, y):
+        ii, jj = int(i), int(j)
+        xas = x_bin_to_a.get(ii)
+        if not xas:
+            continue
+        yas = y_bin_to_a.get(jj)
+        if not yas:
+            continue
+        val = Donuts[(ii, jj)]
+        for xi_id in xas:
+            for yi_id in yas:
+                pair_buckets[(xi_id, yi_id)].append((val, (ii, jj)))
+
+    for key in sorted(pair_buckets):
+        sort_list = pair_buckets[key]
+        sort_list.sort(reverse=True)
+        _cluster_core(sort_list, r, visited, final_list)
     
     sort_list = [] # out of anchor
     for i, j in zip(x, y):
